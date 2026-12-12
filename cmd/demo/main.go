@@ -183,7 +183,13 @@ func run(ctx context.Context, output io.Writer) error {
 		"bonus":     countedDoer{doer: bonusDo{}, calls: &bonusCalls},
 		"sum":       sumDo{},
 	}
-	var cacheStore scheduler.CacheStore = scheduler.NewMemoryCache()
+	memCache := scheduler.NewMemoryCacheWithOptions(scheduler.MemoryCacheOptions{
+		Capacity:            256,
+		InitialCapacity:     64,
+		ProactiveExpiration: true,
+	})
+	defer memCache.Close()
+	var cacheStore scheduler.CacheStore = memCache
 	options := scheduler.RunOptions{MaxParallel: 3, Cache: &scheduler.CacheOptions{
 		Enabled: true,
 		Store:   cacheStore,
@@ -221,9 +227,10 @@ func run(ctx context.Context, output io.Writer) error {
 			return err
 		}
 	}
-	if _, err := fmt.Fprintf(output, "After reuse: source=%d bonus=%d factor=%d\n",
+	memCache.CleanUp()
+	if _, err := fmt.Fprintf(output, "After reuse: source=%d bonus=%d factor=%d cacheEntries=%d\n",
 		sourceCalls.Load(),
-		bonusCalls.Load(), factorCalls.Load()); err != nil {
+		bonusCalls.Load(), factorCalls.Load(), memCache.Len()); err != nil {
 		return err
 	}
 

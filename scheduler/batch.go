@@ -201,7 +201,10 @@ func RunBatch(
 		}
 		sharedExternal[id] = value
 	}
-	sharedResult, err := run(ctx, sharedGraph, sharedDoers, sharedExternal, partitionCache(opts, sharedUnits, cache), allowedEarlyOutputs)
+	sharedOpts := opts
+	sharedOpts.Cache = nil
+	sharedCache := partitionPreparedCache(cache, sharedUnits)
+	sharedResult, err := run(ctx, sharedGraph, sharedDoers, sharedExternal, sharedOpts, allowedEarlyOutputs, sharedCache)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +242,9 @@ func RunBatch(
 		caseDoers[id] = limitedDoer{doer: doer, slots: slots}
 	}
 	caseExternalIDs := caseGraph.ExternalInputs()
-	caseOpts := partitionCache(opts, caseUnits, cache)
+	caseOpts := opts
+	caseOpts.Cache = nil
+	caseCache := partitionPreparedCache(cache, caseUnits)
 	if opts.EarlyExit != nil {
 		baseEarlyExit := opts.EarlyExit
 		caseOpts.EarlyExit = func(unitID string, outputs ArtifactValues, store ArtifactValues) (ArtifactValues, bool) {
@@ -275,7 +280,7 @@ func RunBatch(
 						external[id] = cases[index][id]
 					}
 				}
-				result, err := run(ctx, caseGraph, caseDoers, external, caseOpts, allowedEarlyOutputs)
+				result, err := run(ctx, caseGraph, caseDoers, external, caseOpts, allowedEarlyOutputs, caseCache)
 				outcomes <- outcome{index: index, result: result, err: err}
 			}
 		}()

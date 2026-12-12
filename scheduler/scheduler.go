@@ -99,7 +99,7 @@ func Run(
 	external ArtifactValues,
 	opts RunOptions,
 ) (*RunResult, error) {
-	return run(ctx, graph, doers, external, opts, nil)
+	return run(ctx, graph, doers, external, opts, nil, nil)
 }
 
 func run(
@@ -109,6 +109,7 @@ func run(
 	external ArtifactValues,
 	opts RunOptions,
 	allowedEarlyOutputs map[dag.ArtifactID]struct{},
+	precomputedCache *preparedCache,
 ) (*RunResult, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: nil context", ErrInvalidRunConfig)
@@ -136,9 +137,13 @@ func run(
 		allowedEarlyOutputs = declaredOutputs(units)
 	}
 	externalIDs := graph.ExternalInputs()
-	cache, err := prepareCache(opts.Cache, units)
-	if err != nil {
-		return nil, err
+	cache := precomputedCache
+	if cache == nil {
+		var err error
+		cache, err = prepareCache(opts.Cache, units)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Snapshot caller-owned maps before starting any Do method.
