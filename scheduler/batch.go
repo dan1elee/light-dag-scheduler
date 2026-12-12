@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/dan1elee/light-dag-scheduler/dag"
 )
@@ -204,7 +205,10 @@ func RunBatch(
 	sharedOpts := opts
 	sharedOpts.Cache = nil
 	sharedCache := partitionPreparedCache(cache, sharedUnits)
-	sharedResult, err := run(ctx, sharedGraph, sharedDoers, sharedExternal, sharedOpts, allowedEarlyOutputs, sharedCache)
+	sharedResult, err := run(ctx, sharedGraph, sharedDoers, sharedExternal, sharedOpts, allowedEarlyOutputs, sharedCache, runScope{
+		phase:     RunPhaseShared,
+		caseIndex: -1,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +220,30 @@ func RunBatch(
 	if sharedResult.EarlyStopped || len(caseUnits) == 0 {
 		results := make([]*RunResult, len(cases))
 		for i := range results {
+			if sharedResult.EarlyStopped && len(caseUnits) > 0 && opts.Hooks != nil {
+				caseHookCtx := opts.Hooks.runStart(ctx, RunStartEvent{
+					Phase:     RunPhaseCase,
+					CaseIndex: i,
+					UnitCount: len(caseUnits),
+				})
+				if opts.Hooks.OnUnitEnd != nil {
+					for _, unit := range caseUnits {
+						opts.Hooks.unitEnd(caseHookCtx, UnitEndEvent{
+							Phase:     RunPhaseCase,
+							CaseIndex: i,
+							UnitID:    unit.ID,
+							Status:    UnitStatusSkipped,
+							Skipped:   true,
+						})
+					}
+				}
+				opts.Hooks.runEnd(caseHookCtx, RunEndEvent{
+					Phase:        RunPhaseCase,
+					CaseIndex:    i,
+					EarlyStopped: true,
+					StoppedBy:    sharedResult.StoppedBy,
+				})
+			}
 			artifacts := maps.Clone(cases[i])
 			if artifacts == nil {
 				artifacts = make(ArtifactValues, len(sharedArtifacts))
@@ -280,7 +308,10 @@ func RunBatch(
 						external[id] = cases[index][id]
 					}
 				}
-				result, err := run(ctx, caseGraph, caseDoers, external, caseOpts, allowedEarlyOutputs, caseCache)
+				result, err := run(ctx, caseGraph, caseDoers, external, caseOpts, allowedEarlyOutputs, caseCache, runScope{
+					phase:     RunPhaseCase,
+					caseIndex: index,
+				})
 				outcomes <- outcome{index: index, result: result, err: err}
 			}
 		}()
@@ -362,16 +393,24 @@ type limitedDoer struct {
 }
 
 func (d limitedDoer) Do(ctx context.Context, inputs ArtifactValues) (ArtifactValues, error) {
+	outputs, _, _, err := d.doTimed(ctx, inputs)
+	return outputs, err
+}
+
+func (d limitedDoer) doTimed(ctx context.Context, inputs ArtifactValues) (ArtifactValues, time.Time, time.Time, error) {
 	select {
 	case d.slots <- struct{}{}:
 		defer func() { <-d.slots }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		now := time.Now()
+		return nil, now, now, ctx.Err()
 	}
+	start := time.Now()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, start, start, err
 	}
-	return d.doer.Do(ctx, inputs)
+	outputs, err := d.doer.Do(ctx, inputs)
+	return outputs, start, time.Now(), err
 }
 
 func contextOnly(err error) bool {

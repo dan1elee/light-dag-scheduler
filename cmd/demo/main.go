@@ -216,8 +216,19 @@ func run(ctx context.Context, output io.Writer) error {
 		bonusCalls.Load(), factorCalls.Load()); err != nil {
 		return err
 	}
+	var cachedHits, cachedRuns atomic.Int32
+	cachedOpts := options
+	cachedOpts.Hooks = &scheduler.Hooks{
+		OnUnitEnd: func(_ context.Context, e scheduler.UnitEndEvent) {
+			if e.CacheHit {
+				cachedHits.Add(1)
+			} else if e.Status == scheduler.UnitStatusSucceeded {
+				cachedRuns.Add(1)
+			}
+		},
+	}
 	nextCases := []scheduler.ArtifactValues{{seedID: 7}, {seedID: 10}}
-	cached, err := scheduler.RunBatch(ctx, graph, doers, fixed, nextCases, options)
+	cached, err := scheduler.RunBatch(ctx, graph, doers, fixed, nextCases, cachedOpts)
 	if err != nil {
 		return fmt.Errorf("run cached graph batch: %w", err)
 	}
@@ -228,16 +239,16 @@ func run(ctx context.Context, output io.Writer) error {
 		}
 	}
 	memCache.CleanUp()
-	if _, err := fmt.Fprintf(output, "After reuse: source=%d bonus=%d factor=%d cacheEntries=%d\n",
+	if _, err := fmt.Fprintf(output, "After reuse: source=%d bonus=%d factor=%d cacheEntries=%d (hook hits=%d executed=%d)\n",
 		sourceCalls.Load(),
-		bonusCalls.Load(), factorCalls.Load(), memCache.Len()); err != nil {
+		bonusCalls.Load(), factorCalls.Load(), memCache.Len(), cachedHits.Load(), cachedRuns.Load()); err != nil {
 		return err
 	}
 
 	// Demonstrate EarlyExit and per-case failure isolation on the same graph:
 	// seed=7 runs normally, seed=0 short-circuits right after source (skipping sum),
 	// and seed=-1 fails without affecting the other cases.
-	var isolatedSumCalls atomic.Int32
+	var isolatedSumCalls, hookSucceeded, hookSkipped, hookFailed atomic.Int32
 	isolatedDoers := map[string]scheduler.UnitDoer{
 		"source":    guardedSourceDo{doer: sourceDo{}},
 		"double":    doubleDo{},
@@ -254,6 +265,18 @@ func run(ctx context.Context, output io.Writer) error {
 				return scheduler.ArtifactValues{resultID: 0}, true
 			}
 			return nil, false
+		},
+		Hooks: &scheduler.Hooks{
+			OnUnitEnd: func(_ context.Context, e scheduler.UnitEndEvent) {
+				switch e.Status {
+				case scheduler.UnitStatusSucceeded:
+					hookSucceeded.Add(1)
+				case scheduler.UnitStatusSkipped:
+					hookSkipped.Add(1)
+				case scheduler.UnitStatusFailed:
+					hookFailed.Add(1)
+				}
+			},
 		},
 	}
 	isolatedResults, batchErr := scheduler.RunBatch(ctx, graph, isolatedDoers, fixed, isolatedCases, isolatedOpts)
@@ -279,8 +302,8 @@ func run(ctx context.Context, output io.Writer) error {
 			}
 		}
 	}
-	_, err = fmt.Fprintf(output, "Isolated batch sum calls: %d (batchErr present: %v)\n",
-		isolatedSumCalls.Load(), batchErr != nil)
+	_, err = fmt.Fprintf(output, "Isolated batch sum calls: %d (batchErr present: %v, hooks: succeeded=%d skipped=%d failed=%d)\n",
+		isolatedSumCalls.Load(), batchErr != nil, hookSucceeded.Load(), hookSkipped.Load(), hookFailed.Load())
 	return err
 }
 

@@ -33,11 +33,11 @@ func TestDemo(t *testing.T) {
 		"Shared calls: bonus=1 factor=1\n",
 		"Cached case 0: seed=7 result=77\n",
 		"Cached case 1: seed=10 result=104\n",
-		"After reuse: source=4 bonus=1 factor=1 cacheEntries=18\n",
+		"After reuse: source=4 bonus=1 factor=1 cacheEntries=18 (hook hits=6 executed=4)\n",
 		"Isolated case 0: seed=7 result=77\n",
 		"Isolated case 1: seed=0 result=0 (early-stopped by source)\n",
 		"Isolated case 2: seed=-1 err=unit \"source\" failed: negative seed rejected by downstream\n",
-		"Isolated batch sum calls: 1 (batchErr present: true)\n",
+		"Isolated batch sum calls: 1 (batchErr present: true, hooks: succeeded=7 skipped=6 failed=1)\n",
 	} {
 		if !strings.Contains(output.String(), expected) {
 			t.Errorf("demo output missing %q:\n%s", expected, output.String())

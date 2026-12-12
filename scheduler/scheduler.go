@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"time"
 
 	"github.com/dan1elee/light-dag-scheduler/dag"
 	"github.com/dan1elee/light-dag-scheduler/internal/readyqueue"
@@ -44,6 +45,7 @@ type RunOptions struct {
 	MaxParallel int
 	Cache       *CacheOptions
 	EarlyExit   EarlyExitFunc
+	Hooks       *Hooks
 }
 
 // RunResult contains external inputs and produced artifacts (including any
@@ -99,7 +101,7 @@ func Run(
 	external ArtifactValues,
 	opts RunOptions,
 ) (*RunResult, error) {
-	return run(ctx, graph, doers, external, opts, nil, nil)
+	return run(ctx, graph, doers, external, opts, nil, nil, singleRunScope)
 }
 
 func run(
@@ -110,6 +112,7 @@ func run(
 	opts RunOptions,
 	allowedEarlyOutputs map[dag.ArtifactID]struct{},
 	precomputedCache *preparedCache,
+	scope runScope,
 ) (*RunResult, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: nil context", ErrInvalidRunConfig)
@@ -189,11 +192,24 @@ func run(
 		return nil, err
 	}
 
+	hooks := opts.Hooks
+	runStart := time.Now()
+	hookCtx := hooks.runStart(ctx, RunStartEvent{
+		Phase:     scope.phase,
+		CaseIndex: scope.caseIndex,
+		UnitCount: len(units),
+	})
+
 	store := maps.Clone(external)
 	if store == nil {
 		store = make(ArtifactValues)
 	}
 	if len(units) == 0 {
+		hooks.runEnd(hookCtx, RunEndEvent{
+			Phase:     scope.phase,
+			CaseIndex: scope.caseIndex,
+			Duration:  time.Since(runStart),
+		})
 		return &RunResult{Artifacts: store}, nil
 	}
 
@@ -204,22 +220,34 @@ func run(
 	if maxParallel > len(units) {
 		maxParallel = len(units)
 	}
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(hookCtx)
 	defer cancel()
 
 	ready := make(readyqueue.IDs, 0, len(units))
+	var readyAt map[string]time.Time
+	var started map[string]bool
+	if hooks != nil {
+		readyAt = make(map[string]time.Time, len(units))
+		started = make(map[string]bool, len(units))
+	}
 	for _, unit := range units {
 		if remaining[unit.ID] == 0 {
 			ready = append(ready, unit.ID)
+			if readyAt != nil {
+				readyAt[unit.ID] = runStart
+			}
 		}
 	}
 	heap.Init(&ready)
 
 	type completion struct {
-		id      string
-		outputs ArtifactValues
-		err     error
-		key     string
+		id            string
+		unitCtx       context.Context
+		outputs       ArtifactValues
+		err           error
+		key           string
+		queueDuration time.Duration
+		duration      time.Duration
 	}
 	completions := make(chan completion, maxParallel)
 	failures := make(map[string]error)
@@ -231,6 +259,61 @@ func run(
 	stop := func() {
 		stopped = true
 		cancel()
+	}
+	emitUnitEnd := func(
+		uCtx context.Context,
+		unitID string,
+		status UnitStatus,
+		queueDur, dur time.Duration,
+		cacheHit, didEarlyStop bool,
+		err error,
+	) {
+		if hooks == nil || hooks.OnUnitEnd == nil {
+			return
+		}
+		hooks.unitEnd(uCtx, UnitEndEvent{
+			Phase:         scope.phase,
+			CaseIndex:     scope.caseIndex,
+			UnitID:        unitID,
+			Status:        status,
+			QueueDuration: queueDur,
+			Duration:      dur,
+			CacheHit:      cacheHit,
+			EarlyStopped:  didEarlyStop,
+			Err:           err,
+		})
+	}
+	finishRun := func(res *RunResult, err error) (*RunResult, error) {
+		if hooks != nil {
+			if hooks.OnUnitEnd != nil {
+				for _, unit := range units {
+					if !started[unit.ID] {
+						hooks.unitEnd(hookCtx, UnitEndEvent{
+							Phase:     scope.phase,
+							CaseIndex: scope.caseIndex,
+							UnitID:    unit.ID,
+							Status:    UnitStatusSkipped,
+							Skipped:   true,
+						})
+					}
+				}
+			}
+			var runEarlyStopped bool
+			var runStoppedBy string
+			if res != nil {
+				runEarlyStopped = res.EarlyStopped
+				runStoppedBy = res.StoppedBy
+			}
+			hooks.runEnd(hookCtx, RunEndEvent{
+				Phase:        scope.phase,
+				CaseIndex:    scope.caseIndex,
+				Duration:     time.Since(runStart),
+				EarlyStopped: runEarlyStopped,
+				StoppedBy:    runStoppedBy,
+				Err:          err,
+			})
+		}
+		return res, err
 	}
 	applyEarlyExit := func(id string, outputs ArtifactValues) (bool, error) {
 		if opts.EarlyExit == nil {
@@ -270,11 +353,27 @@ func run(
 		for !stopped && running < maxParallel && ready.Len() > 0 {
 			id := heap.Pop(&ready).(string)
 			unit := byID[id]
+			var dispatchTime time.Time
+			var queueDur time.Duration
+			unitCtx := runCtx
+			if hooks != nil {
+				started[id] = true
+				dispatchTime = time.Now()
+				queueDur = dispatchTime.Sub(readyAt[id])
+				unitCtx = hooks.unitStart(runCtx, UnitStartEvent{
+					Phase:         scope.phase,
+					CaseIndex:     scope.caseIndex,
+					UnitID:        id,
+					QueueDuration: queueDur,
+				})
+			}
 			inputs := make(ArtifactValues, len(unit.Inputs))
 			for _, artifact := range unit.Inputs {
 				value, ok := store[artifact]
 				if !ok {
-					failures[id] = fmt.Errorf("artifact %q unavailable after dependencies completed", artifact)
+					err := fmt.Errorf("artifact %q unavailable after dependencies completed", artifact)
+					failures[id] = err
+					emitUnitEnd(unitCtx, id, UnitStatusFailed, queueDur, time.Since(dispatchTime), false, false, &UnitError{UnitID: id, Err: err})
 					stop()
 					break
 				}
@@ -288,23 +387,27 @@ func run(
 				candidate, ok, err := cache.key(unit, inputs)
 				if err != nil {
 					failures[id] = err
+					emitUnitEnd(unitCtx, id, UnitStatusFailed, queueDur, time.Since(dispatchTime), false, false, &UnitError{UnitID: id, Err: err})
 					stop()
 					break
 				}
 				if ctx.Err() != nil {
+					emitUnitEnd(unitCtx, id, UnitStatusCanceled, queueDur, time.Since(dispatchTime), false, false, ctx.Err())
 					parentDone = nil
 					stop()
 					break
 				}
 				if ok {
 					key = candidate
-					outputs, hit, err := cache.load(runCtx, unit, key)
+					outputs, hit, err := cache.load(unitCtx, unit, key)
 					if err != nil {
 						failures[id] = err
+						emitUnitEnd(unitCtx, id, UnitStatusFailed, queueDur, time.Since(dispatchTime), false, false, &UnitError{UnitID: id, Err: err})
 						stop()
 						break
 					}
 					if ctx.Err() != nil {
+						emitUnitEnd(unitCtx, id, UnitStatusCanceled, queueDur, time.Since(dispatchTime), false, false, ctx.Err())
 						parentDone = nil
 						stop()
 						break
@@ -319,15 +422,24 @@ func run(
 						didEarlyStop, err := applyEarlyExit(id, outputs)
 						if err != nil {
 							failures[id] = err
+							emitUnitEnd(unitCtx, id, UnitStatusFailed, queueDur, time.Since(dispatchTime), true, false, &UnitError{UnitID: id, Err: err})
 							stop()
 							break
 						}
-						if didEarlyStop || stopped {
+						if stopped && !didEarlyStop {
+							emitUnitEnd(unitCtx, id, UnitStatusCanceled, queueDur, time.Since(dispatchTime), true, false, ctx.Err())
+							break
+						}
+						emitUnitEnd(unitCtx, id, UnitStatusCached, queueDur, time.Since(dispatchTime), true, didEarlyStop, nil)
+						if didEarlyStop {
 							break
 						}
 						for _, successor := range successors[id] {
 							remaining[successor]--
 							if remaining[successor] == 0 {
+								if readyAt != nil {
+									readyAt[successor] = time.Now()
+								}
 								heap.Push(&ready, successor)
 							}
 						}
@@ -336,10 +448,27 @@ func run(
 				}
 			}
 			running++
-			go func(id string, doer UnitDoer, inputs ArtifactValues, key string) {
-				outputs, err := callDo(runCtx, doer, inputs)
-				completions <- completion{id: id, outputs: outputs, err: err, key: key}
-			}(id, bound[id], inputs, key)
+			unitReadyAt := time.Time{}
+			if readyAt != nil {
+				unitReadyAt = readyAt[id]
+			}
+			go func(id string, unitCtx context.Context, doer UnitDoer, inputs ArtifactValues, key string, readyTime time.Time) {
+				if hooks != nil {
+					outputs, execStart, execEnd, err := callDoTimed(unitCtx, doer, inputs)
+					completions <- completion{
+						id:            id,
+						unitCtx:       unitCtx,
+						outputs:       outputs,
+						err:           err,
+						key:           key,
+						queueDuration: execStart.Sub(readyTime),
+						duration:      execEnd.Sub(execStart),
+					}
+					return
+				}
+				outputs, err := callDo(unitCtx, doer, inputs)
+				completions <- completion{id: id, unitCtx: unitCtx, outputs: outputs, err: err, key: key}
+			}(id, unitCtx, bound[id], inputs, key, unitReadyAt)
 			if parentDone != nil && ctx.Err() != nil {
 				parentDone = nil
 				stop()
@@ -348,19 +477,19 @@ func run(
 
 		if running == 0 {
 			if earlyStopped {
-				return &RunResult{
+				return finishRun(&RunResult{
 					Artifacts:    maps.Clone(store),
 					EarlyStopped: true,
 					StoppedBy:    stoppedBy,
-				}, nil
+				}, nil)
 			}
 			if stopped {
-				return nil, runError(ctx.Err(), failures)
+				return finishRun(nil, runError(ctx.Err(), failures))
 			}
 			if completed == len(units) {
-				return &RunResult{Artifacts: maps.Clone(store)}, nil
+				return finishRun(&RunResult{Artifacts: maps.Clone(store)}, nil)
 			}
-			return nil, fmt.Errorf("scheduler: no runnable units with %d unfinished", len(units)-completed)
+			return finishRun(nil, fmt.Errorf("scheduler: no runnable units with %d unfinished", len(units)-completed))
 		}
 
 		select {
@@ -374,28 +503,37 @@ func run(
 				// Cancellation caused by an earlier failure is not an
 				// independent failure of another unit. Once early exit has
 				// decided the run, in-flight errors are ignored while draining.
-				if !earlyStopped && (!stopped || (!errors.Is(result.err, context.Canceled) &&
-					(ctx.Err() == nil || !errors.Is(result.err, ctx.Err())))) {
+				recordedFailure := !earlyStopped && (!stopped || (!errors.Is(result.err, context.Canceled) &&
+					(ctx.Err() == nil || !errors.Is(result.err, ctx.Err()))))
+				if recordedFailure {
 					failures[result.id] = result.err
+					emitUnitEnd(result.unitCtx, result.id, UnitStatusFailed, result.queueDuration, result.duration, false, false, &UnitError{UnitID: result.id, Err: result.err})
+				} else {
+					emitUnitEnd(result.unitCtx, result.id, UnitStatusCanceled, result.queueDuration, result.duration, false, false, result.err)
 				}
 				stop()
+				continue
 			}
 			if stopped {
+				emitUnitEnd(result.unitCtx, result.id, UnitStatusCanceled, result.queueDuration, result.duration, false, false, runCtx.Err())
 				continue
 			}
 			unit := byID[result.id]
 			if err := validateOutputs(unit, result.outputs); err != nil {
 				failures[result.id] = err
+				emitUnitEnd(result.unitCtx, result.id, UnitStatusFailed, result.queueDuration, result.duration, false, false, &UnitError{UnitID: result.id, Err: err})
 				stop()
 				continue
 			}
 			if result.key != "" {
-				if err := cache.save(runCtx, result.key, result.outputs); err != nil {
+				if err := cache.save(result.unitCtx, result.key, result.outputs); err != nil {
 					failures[result.id] = err
+					emitUnitEnd(result.unitCtx, result.id, UnitStatusFailed, result.queueDuration, result.duration, false, false, &UnitError{UnitID: result.id, Err: err})
 					stop()
 					continue
 				}
 				if ctx.Err() != nil {
+					emitUnitEnd(result.unitCtx, result.id, UnitStatusCanceled, result.queueDuration, result.duration, false, false, ctx.Err())
 					parentDone = nil
 					stop()
 					continue
@@ -408,15 +546,24 @@ func run(
 			didEarlyStop, err := applyEarlyExit(result.id, result.outputs)
 			if err != nil {
 				failures[result.id] = err
+				emitUnitEnd(result.unitCtx, result.id, UnitStatusFailed, result.queueDuration, result.duration, false, false, &UnitError{UnitID: result.id, Err: err})
 				stop()
 				continue
 			}
-			if didEarlyStop || stopped {
+			if stopped && !didEarlyStop {
+				emitUnitEnd(result.unitCtx, result.id, UnitStatusCanceled, result.queueDuration, result.duration, false, false, ctx.Err())
+				continue
+			}
+			emitUnitEnd(result.unitCtx, result.id, UnitStatusSucceeded, result.queueDuration, result.duration, false, didEarlyStop, nil)
+			if didEarlyStop {
 				continue
 			}
 			for _, successor := range successors[result.id] {
 				remaining[successor]--
 				if remaining[successor] == 0 {
+					if readyAt != nil {
+						readyAt[successor] = time.Now()
+					}
 					heap.Push(&ready, successor)
 				}
 			}
@@ -444,6 +591,10 @@ func nilInterface(value any) bool {
 	}
 }
 
+type timedDoer interface {
+	doTimed(ctx context.Context, inputs ArtifactValues) (outputs ArtifactValues, start, end time.Time, err error)
+}
+
 func callDo(ctx context.Context, doer UnitDoer, inputs ArtifactValues) (outputs ArtifactValues, err error) {
 	defer func() {
 		if value := recover(); value != nil {
@@ -456,6 +607,27 @@ func callDo(ctx context.Context, doer UnitDoer, inputs ArtifactValues) (outputs 
 		return nil, err
 	}
 	return maps.Clone(outputs), nil
+}
+
+func callDoTimed(ctx context.Context, doer UnitDoer, inputs ArtifactValues) (outputs ArtifactValues, start, end time.Time, err error) {
+	start = time.Now()
+	defer func() {
+		if value := recover(); value != nil {
+			outputs = nil
+			end = time.Now()
+			err = &UnitPanicError{Value: value, Stack: string(debug.Stack())}
+		}
+	}()
+	if timed, ok := doer.(timedDoer); ok {
+		outputs, start, end, err = timed.doTimed(ctx, inputs)
+	} else {
+		outputs, err = doer.Do(ctx, inputs)
+		end = time.Now()
+	}
+	if err != nil {
+		return nil, start, end, err
+	}
+	return maps.Clone(outputs), start, end, nil
 }
 
 func declaredOutputs(units []dag.Unit) map[dag.ArtifactID]struct{} {
