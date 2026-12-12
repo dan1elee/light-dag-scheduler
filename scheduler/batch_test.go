@@ -267,32 +267,51 @@ func TestRunBatchRejectsInvalidInputsBeforeDo(t *testing.T) {
 	}
 }
 
-func TestRunBatchFailureReportsCaseAndStopsOtherCases(t *testing.T) {
+func TestRunBatchIsolatesCaseFailureAndKeepsOtherCases(t *testing.T) {
 	graph := mustBuild(t, []dag.Unit{
 		{ID: "shared", Outputs: []dag.ArtifactID{"constant"}},
 		{ID: "varying", Inputs: []dag.ArtifactID{"seed", "constant"}, Outputs: []dag.ArtifactID{"out"}},
 	})
 	cause := errors.New("bad seed")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	failedReturned := make(chan struct{})
 	var sharedCalls atomic.Int32
 	doers := map[string]UnitDoer{
 		"shared": doFunc(func(context.Context, ArtifactValues) (ArtifactValues, error) {
 			sharedCalls.Add(1)
 			return ArtifactValues{"constant": 1}, nil
 		}),
-		"varying": doFunc(func(_ context.Context, in ArtifactValues) (ArtifactValues, error) {
+		"varying": doFunc(func(ctx context.Context, in ArtifactValues) (ArtifactValues, error) {
 			if in["seed"] == 2 {
+				close(failedReturned)
 				return nil, cause
+			}
+			// Wait until case 1 has already failed to verify other cases are not canceled.
+			select {
+			case <-failedReturned:
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 			return ArtifactValues{"out": in["seed"]}, nil
 		}),
 	}
-	results, err := RunBatch(context.Background(), graph, doers, nil,
+	results, err := RunBatch(ctx, graph, doers, nil,
 		[]ArtifactValues{{"seed": 1}, {"seed": 2}, {"seed": 3}}, RunOptions{MaxParallel: 3})
 	var caseErr *CaseError
-	if results != nil || !errors.Is(err, cause) || !errors.As(err, &caseErr) ||
+	if len(results) != 3 || !errors.Is(err, cause) || !errors.As(err, &caseErr) ||
 		caseErr.Index != 1 || sharedCalls.Load() != 1 {
-		t.Errorf("RunBatch() = (%v, %v), case = %v, shared calls = %d",
+		t.Fatalf("RunBatch() = (%v, %v), case = %v, shared calls = %d",
 			results, err, caseErr, sharedCalls.Load())
+	}
+	if results[0] == nil || results[0].Err != nil || results[0].Artifacts["out"] != 1 {
+		t.Errorf("case 0 result = %+v, want out=1", results[0])
+	}
+	if results[1] == nil || !errors.Is(results[1].Err, cause) || results[1].Artifacts != nil {
+		t.Errorf("case 1 result = %+v, want Err=%v and nil Artifacts", results[1], cause)
+	}
+	if results[2] == nil || results[2].Err != nil || results[2].Artifacts["out"] != 3 {
+		t.Errorf("case 2 result = %+v, want out=3", results[2])
 	}
 	doers["shared"] = doFunc(func(context.Context, ArtifactValues) (ArtifactValues, error) {
 		return nil, cause
@@ -301,6 +320,39 @@ func TestRunBatchFailureReportsCaseAndStopsOtherCases(t *testing.T) {
 		[]ArtifactValues{{"seed": 1}}, RunOptions{})
 	if results != nil || !errors.Is(err, cause) || errors.As(err, &caseErr) {
 		t.Errorf("shared failure = (%v, %v), should not have a case index", results, err)
+	}
+}
+
+func TestRunBatchIsolatesMultipleCaseFailuresInIndexOrder(t *testing.T) {
+	graph := mustBuild(t, []dag.Unit{
+		{ID: "varying", Inputs: []dag.ArtifactID{"seed"}, Outputs: []dag.ArtifactID{"out"}},
+	})
+	errZero, errTwo := errors.New("case0 failed"), errors.New("case2 failed")
+	doers := map[string]UnitDoer{
+		"varying": doFunc(func(_ context.Context, in ArtifactValues) (ArtifactValues, error) {
+			switch in["seed"] {
+			case 0:
+				return nil, errZero
+			case 2:
+				return nil, errTwo
+			default:
+				return ArtifactValues{"out": in["seed"]}, nil
+			}
+		}),
+	}
+	results, err := RunBatch(context.Background(), graph, doers, nil,
+		[]ArtifactValues{{"seed": 0}, {"seed": 1}, {"seed": 2}}, RunOptions{MaxParallel: 3})
+	if len(results) != 3 || !errors.Is(err, errZero) || !errors.Is(err, errTwo) {
+		t.Fatalf("RunBatch() = (%+v, %v)", results, err)
+	}
+	if !errors.Is(results[0].Err, errZero) || results[0].Artifacts != nil {
+		t.Errorf("case 0 = %+v", results[0])
+	}
+	if results[1].Err != nil || results[1].Artifacts["out"] != 1 {
+		t.Errorf("case 1 = %+v", results[1])
+	}
+	if !errors.Is(results[2].Err, errTwo) || results[2].Artifacts != nil {
+		t.Errorf("case 2 = %+v", results[2])
 	}
 }
 

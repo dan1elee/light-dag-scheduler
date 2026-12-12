@@ -26,17 +26,37 @@ type UnitDoer interface {
 	Do(ctx context.Context, inputs ArtifactValues) (outputs ArtifactValues, err error)
 }
 
+// EarlyExitFunc is called after a unit commits its outputs (whether computed
+// by Do or loaded from Cache). Returning stop=true stops dispatching remaining
+// units, cancels in-flight units of the current run, merges finalOutputs into
+// the run's artifacts, and returns an early-stopped RunResult with a nil error.
+//
+// Keys in finalOutputs must be declared outputs of units in the graph; returning
+// nil or an empty finalOutputs map is allowed. The outputs and store maps are
+// shallow snapshots; mutable artifact values remain shallowly shared. In
+// RunBatch, EarlyExitFunc may be called concurrently across cases and must be
+// safe to reenter.
+type EarlyExitFunc func(unitID string, outputs ArtifactValues, store ArtifactValues) (finalOutputs ArtifactValues, stop bool)
+
 // RunOptions controls execution. MaxParallel defaults to runtime.GOMAXPROCS(0);
 // a negative value is invalid. Cache is disabled unless explicitly enabled.
 type RunOptions struct {
 	MaxParallel int
 	Cache       *CacheOptions
+	EarlyExit   EarlyExitFunc
 }
 
-// RunResult contains external inputs and every produced artifact, not only
-// terminal outputs. The map is a shallow snapshot of the completed run.
+// RunResult contains external inputs and produced artifacts (including any
+// final outputs synthesized by EarlyExit). The map is a shallow snapshot of
+// the completed run.
+//
+// In RunBatch, a per-case failure sets Err on that case's RunResult (leaving
+// Artifacts nil) without affecting other cases.
 type RunResult struct {
-	Artifacts ArtifactValues
+	Artifacts    ArtifactValues
+	EarlyStopped bool
+	StoppedBy    string
+	Err          error
 }
 
 var (
@@ -68,15 +88,27 @@ func (e *UnitPanicError) Error() string {
 	return fmt.Sprintf("unit panicked: %v", e.Value)
 }
 
-// Run executes every unit in a graph produced by dag.Build. It returns no
-// partial result on failure. Running Do methods must cooperate with
-// cancellation: Run waits for all started units before returning.
+// Run executes a graph produced by dag.Build. It stops early when EarlyExit
+// reports a final decision, and returns no partial result on failure. Running
+// Do methods must cooperate with cancellation: Run waits for all started units
+// before returning.
 func Run(
 	ctx context.Context,
 	graph *dag.Graph,
 	doers map[string]UnitDoer,
 	external ArtifactValues,
 	opts RunOptions,
+) (*RunResult, error) {
+	return run(ctx, graph, doers, external, opts, nil)
+}
+
+func run(
+	ctx context.Context,
+	graph *dag.Graph,
+	doers map[string]UnitDoer,
+	external ArtifactValues,
+	opts RunOptions,
+	allowedEarlyOutputs map[dag.ArtifactID]struct{},
 ) (*RunResult, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: nil context", ErrInvalidRunConfig)
@@ -99,6 +131,9 @@ func Run(
 		predecessors, _ := graph.Predecessors(unit.ID)
 		remaining[unit.ID] = len(predecessors)
 		successors[unit.ID], _ = graph.Successors(unit.ID)
+	}
+	if allowedEarlyOutputs == nil && opts.EarlyExit != nil {
+		allowedEarlyOutputs = declaredOutputs(units)
 	}
 	externalIDs := graph.ExternalInputs()
 	cache, err := prepareCache(opts.Cache, units)
@@ -185,10 +220,39 @@ func Run(
 	failures := make(map[string]error)
 	running, completed := 0, 0
 	stopped := false
+	earlyStopped := false
+	stoppedBy := ""
 	parentDone := ctx.Done()
 	stop := func() {
 		stopped = true
 		cancel()
+	}
+	applyEarlyExit := func(id string, outputs ArtifactValues) (bool, error) {
+		if opts.EarlyExit == nil {
+			return false, nil
+		}
+		finalOutputs, shouldStop, err := callEarlyExit(opts.EarlyExit, id, outputs, store)
+		if err != nil {
+			return false, err
+		}
+		if ctx.Err() != nil {
+			parentDone = nil
+			stop()
+			return false, nil
+		}
+		if !shouldStop {
+			return false, nil
+		}
+		if err := validateEarlyExitOutputs(id, finalOutputs, allowedEarlyOutputs); err != nil {
+			return false, err
+		}
+		for artifact, value := range finalOutputs {
+			store[artifact] = value
+		}
+		earlyStopped = true
+		stoppedBy = id
+		stop()
+		return true, nil
 	}
 
 	for {
@@ -247,6 +311,15 @@ func Run(
 							store[artifact] = value
 						}
 						completed++
+						didEarlyStop, err := applyEarlyExit(id, outputs)
+						if err != nil {
+							failures[id] = err
+							stop()
+							break
+						}
+						if didEarlyStop || stopped {
+							break
+						}
 						for _, successor := range successors[id] {
 							remaining[successor]--
 							if remaining[successor] == 0 {
@@ -269,6 +342,13 @@ func Run(
 		}
 
 		if running == 0 {
+			if earlyStopped {
+				return &RunResult{
+					Artifacts:    maps.Clone(store),
+					EarlyStopped: true,
+					StoppedBy:    stoppedBy,
+				}, nil
+			}
 			if stopped {
 				return nil, runError(ctx.Err(), failures)
 			}
@@ -287,9 +367,10 @@ func Run(
 			}
 			if result.err != nil {
 				// Cancellation caused by an earlier failure is not an
-				// independent failure of another unit.
-				if !stopped || (!errors.Is(result.err, context.Canceled) &&
-					(ctx.Err() == nil || !errors.Is(result.err, ctx.Err()))) {
+				// independent failure of another unit. Once early exit has
+				// decided the run, in-flight errors are ignored while draining.
+				if !earlyStopped && (!stopped || (!errors.Is(result.err, context.Canceled) &&
+					(ctx.Err() == nil || !errors.Is(result.err, ctx.Err())))) {
 					failures[result.id] = result.err
 				}
 				stop()
@@ -319,6 +400,15 @@ func Run(
 				store[artifact] = value
 			}
 			completed++
+			didEarlyStop, err := applyEarlyExit(result.id, result.outputs)
+			if err != nil {
+				failures[result.id] = err
+				stop()
+				continue
+			}
+			if didEarlyStop || stopped {
+				continue
+			}
 			for _, successor := range successors[result.id] {
 				remaining[successor]--
 				if remaining[successor] == 0 {
@@ -361,6 +451,49 @@ func callDo(ctx context.Context, doer UnitDoer, inputs ArtifactValues) (outputs 
 		return nil, err
 	}
 	return maps.Clone(outputs), nil
+}
+
+func declaredOutputs(units []dag.Unit) map[dag.ArtifactID]struct{} {
+	outputs := make(map[dag.ArtifactID]struct{})
+	for _, unit := range units {
+		for _, id := range unit.Outputs {
+			outputs[id] = struct{}{}
+		}
+	}
+	return outputs
+}
+
+func callEarlyExit(
+	fn EarlyExitFunc,
+	unitID string,
+	outputs ArtifactValues,
+	store ArtifactValues,
+) (finalOutputs ArtifactValues, stop bool, err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			finalOutputs, stop = nil, false
+			err = &UnitPanicError{Value: value, Stack: string(debug.Stack())}
+		}
+	}()
+	finalOutputs, stop = fn(unitID, maps.Clone(outputs), maps.Clone(store))
+	if !stop {
+		return nil, false, nil
+	}
+	return maps.Clone(finalOutputs), true, nil
+}
+
+func validateEarlyExitOutputs(unitID string, outputs ArtifactValues, allowed map[dag.ArtifactID]struct{}) error {
+	var extra []dag.ArtifactID
+	for id := range outputs {
+		if _, ok := allowed[id]; !ok {
+			extra = append(extra, id)
+		}
+	}
+	if len(extra) != 0 {
+		slices.Sort(extra)
+		return fmt.Errorf("%w: early exit by unit %q returned undeclared output %q", ErrInvalidOutput, unitID, extra[0])
+	}
+	return nil
 }
 
 func validateOutputs(unit dag.Unit, outputs ArtifactValues) error {

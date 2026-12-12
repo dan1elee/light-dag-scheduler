@@ -23,10 +23,22 @@ func (e *CaseError) Unwrap() error { return e.Err }
 
 // RunBatch executes the same graph for multiple sets of varying external
 // inputs. Units independent of every varying input run once and their outputs
-// are shared. Results are ordered like cases; no partial results are returned.
+// are shared. Results are ordered like cases.
 //
-// The same UnitDoer may run concurrently for different cases and must be safe
-// to reenter. Artifact values are only shallow-copied between cases.
+// Cases are isolated from one another: a failure or early exit in one case
+// does not cancel or affect other cases. When some cases fail (without parent
+// context cancellation), RunBatch still returns the full results slice—with
+// Err set on failed cases and Artifacts populated on succeeded or early-stopped
+// cases—alongside a joined error containing each CaseError. Configuration
+// errors, shared-phase failures, and parent context cancellation return nil
+// results and an error.
+//
+// If EarlyExit stops the shared phase, the per-case phase is skipped and every
+// case receives the early-stopped result.
+//
+// The same UnitDoer (and EarlyExit callback) may run concurrently for different
+// cases and must be safe to reenter. Artifact values are only shallow-copied
+// between cases.
 func RunBatch(
 	ctx context.Context,
 	graph *dag.Graph,
@@ -177,6 +189,10 @@ func RunBatch(
 		return nil, err
 	}
 
+	var allowedEarlyOutputs map[dag.ArtifactID]struct{}
+	if opts.EarlyExit != nil {
+		allowedEarlyOutputs = declaredOutputs(units)
+	}
 	sharedExternal := make(ArtifactValues)
 	for _, id := range sharedGraph.ExternalInputs() {
 		value, ok := shared[id]
@@ -185,7 +201,7 @@ func RunBatch(
 		}
 		sharedExternal[id] = value
 	}
-	sharedResult, err := Run(ctx, sharedGraph, sharedDoers, sharedExternal, partitionCache(opts, sharedUnits, cache))
+	sharedResult, err := run(ctx, sharedGraph, sharedDoers, sharedExternal, partitionCache(opts, sharedUnits, cache), allowedEarlyOutputs)
 	if err != nil {
 		return nil, err
 	}
@@ -194,10 +210,19 @@ func RunBatch(
 		sharedArtifacts = make(ArtifactValues)
 	}
 	maps.Copy(sharedArtifacts, sharedResult.Artifacts)
-	if len(caseUnits) == 0 {
+	if sharedResult.EarlyStopped || len(caseUnits) == 0 {
 		results := make([]*RunResult, len(cases))
 		for i := range results {
-			results[i] = &RunResult{Artifacts: maps.Clone(sharedArtifacts)}
+			artifacts := maps.Clone(cases[i])
+			if artifacts == nil {
+				artifacts = make(ArtifactValues, len(sharedArtifacts))
+			}
+			maps.Copy(artifacts, sharedArtifacts)
+			results[i] = &RunResult{
+				Artifacts:    artifacts,
+				EarlyStopped: sharedResult.EarlyStopped,
+				StoppedBy:    sharedResult.StoppedBy,
+			}
 		}
 		return results, nil
 	}
@@ -214,8 +239,16 @@ func RunBatch(
 		caseDoers[id] = limitedDoer{doer: doer, slots: slots}
 	}
 	caseExternalIDs := caseGraph.ExternalInputs()
-	batchCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	caseOpts := partitionCache(opts, caseUnits, cache)
+	if opts.EarlyExit != nil {
+		baseEarlyExit := opts.EarlyExit
+		caseOpts.EarlyExit = func(unitID string, outputs ArtifactValues, store ArtifactValues) (ArtifactValues, bool) {
+			merged := make(ArtifactValues, len(sharedArtifacts)+len(store))
+			maps.Copy(merged, sharedArtifacts)
+			maps.Copy(merged, store)
+			return baseEarlyExit(unitID, outputs, merged)
+		}
+	}
 
 	type outcome struct {
 		index  int
@@ -231,7 +264,7 @@ func RunBatch(
 		go func() {
 			defer workers.Done()
 			for index := range jobs {
-				if batchCtx.Err() != nil {
+				if ctx.Err() != nil {
 					continue
 				}
 				external := make(ArtifactValues, len(caseExternalIDs))
@@ -242,18 +275,15 @@ func RunBatch(
 						external[id] = cases[index][id]
 					}
 				}
-				result, err := Run(batchCtx, caseGraph, caseDoers, external, partitionCache(opts, caseUnits, cache))
+				result, err := run(ctx, caseGraph, caseDoers, external, caseOpts, allowedEarlyOutputs)
 				outcomes <- outcome{index: index, result: result, err: err}
-				if err != nil && !contextOnly(err) {
-					cancel()
-				}
 			}
 		}()
 	}
 dispatch:
 	for index := range cases {
 		select {
-		case <-batchCtx.Done():
+		case <-ctx.Done():
 			break dispatch
 		case jobs <- index:
 		}
@@ -264,36 +294,42 @@ dispatch:
 
 	results := make([]*RunResult, len(cases))
 	caseErrors := make(map[int]error)
+	parentErr := ctx.Err()
 	for completed := range outcomes {
 		if completed.err != nil {
-			if !contextOnly(completed.err) {
+			if parentErr == nil || !contextOnly(completed.err) {
 				caseErrors[completed.index] = completed.err
+				results[completed.index] = &RunResult{Err: completed.err}
 			}
 			continue
 		}
 		artifacts := maps.Clone(sharedArtifacts)
 		maps.Copy(artifacts, completed.result.Artifacts)
-		results[completed.index] = &RunResult{Artifacts: artifacts}
+		results[completed.index] = &RunResult{
+			Artifacts:    artifacts,
+			EarlyStopped: completed.result.EarlyStopped,
+			StoppedBy:    completed.result.StoppedBy,
+		}
 	}
 	var all []error
-	if err := ctx.Err(); err != nil {
-		all = append(all, err)
+	if parentErr != nil {
+		all = append(all, parentErr)
 	}
 	for index := range cases {
 		if err, ok := caseErrors[index]; ok {
 			all = append(all, &CaseError{Index: index, Err: err})
 		}
 	}
-	if len(all) != 0 {
+	if parentErr != nil {
 		return nil, errors.Join(all...)
-	}
-	if batchCtx.Err() != nil {
-		return nil, batchCtx.Err()
 	}
 	for index, result := range results {
 		if result == nil {
 			return nil, fmt.Errorf("scheduler: case %d did not complete", index)
 		}
+	}
+	if len(all) != 0 {
+		return results, errors.Join(all...)
 	}
 	return results, nil
 }

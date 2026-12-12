@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -91,6 +92,21 @@ type countedDoer struct {
 
 func (d countedDoer) Do(ctx context.Context, inputs scheduler.ArtifactValues) (scheduler.ArtifactValues, error) {
 	d.calls.Add(1)
+	return d.doer.Do(ctx, inputs)
+}
+
+type guardedSourceDo struct {
+	doer scheduler.UnitDoer
+}
+
+func (d guardedSourceDo) Do(ctx context.Context, inputs scheduler.ArtifactValues) (scheduler.ArtifactValues, error) {
+	seed, err := intInput(inputs, seedID)
+	if err != nil {
+		return nil, err
+	}
+	if seed < 0 {
+		return nil, errors.New("negative seed rejected by downstream")
+	}
 	return d.doer.Do(ctx, inputs)
 }
 
@@ -205,9 +221,59 @@ func run(ctx context.Context, output io.Writer) error {
 			return err
 		}
 	}
-	_, err = fmt.Fprintf(output, "After reuse: source=%d bonus=%d factor=%d\n",
+	if _, err := fmt.Fprintf(output, "After reuse: source=%d bonus=%d factor=%d\n",
 		sourceCalls.Load(),
-		bonusCalls.Load(), factorCalls.Load())
+		bonusCalls.Load(), factorCalls.Load()); err != nil {
+		return err
+	}
+
+	// Demonstrate EarlyExit and per-case failure isolation on the same graph:
+	// seed=7 runs normally, seed=0 short-circuits right after source (skipping sum),
+	// and seed=-1 fails without affecting the other cases.
+	var isolatedSumCalls atomic.Int32
+	isolatedDoers := map[string]scheduler.UnitDoer{
+		"source":    guardedSourceDo{doer: sourceDo{}},
+		"double":    doubleDo{},
+		"increment": incrementDo{},
+		"factor":    factorDo{},
+		"bonus":     bonusDo{},
+		"sum":       countedDoer{doer: sumDo{}, calls: &isolatedSumCalls},
+	}
+	isolatedCases := []scheduler.ArtifactValues{{seedID: 7}, {seedID: 0}, {seedID: -1}}
+	isolatedOpts := scheduler.RunOptions{
+		MaxParallel: 3,
+		EarlyExit: func(unitID string, outputs, _ scheduler.ArtifactValues) (scheduler.ArtifactValues, bool) {
+			if unitID == "source" && outputs[rawID] == 0 {
+				return scheduler.ArtifactValues{resultID: 0}, true
+			}
+			return nil, false
+		},
+	}
+	isolatedResults, batchErr := scheduler.RunBatch(ctx, graph, isolatedDoers, fixed, isolatedCases, isolatedOpts)
+	if isolatedResults == nil {
+		return fmt.Errorf("run isolated batch: %w", batchErr)
+	}
+	for i, result := range isolatedResults {
+		switch {
+		case result.Err != nil:
+			if _, err := fmt.Fprintf(output, "Isolated case %d: seed=%v err=%v\n",
+				i, isolatedCases[i][seedID], result.Err); err != nil {
+				return err
+			}
+		case result.EarlyStopped:
+			if _, err := fmt.Fprintf(output, "Isolated case %d: seed=%v result=%v (early-stopped by %s)\n",
+				i, isolatedCases[i][seedID], result.Artifacts[resultID], result.StoppedBy); err != nil {
+				return err
+			}
+		default:
+			if _, err := fmt.Fprintf(output, "Isolated case %d: seed=%v result=%v\n",
+				i, isolatedCases[i][seedID], result.Artifacts[resultID]); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = fmt.Fprintf(output, "Isolated batch sum calls: %d (batchErr present: %v)\n",
+		isolatedSumCalls.Load(), batchErr != nil)
 	return err
 }
 
