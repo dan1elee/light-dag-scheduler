@@ -190,14 +190,24 @@ func run(ctx context.Context, output io.Writer) error {
 	})
 	defer memCache.Close()
 	var cacheStore scheduler.CacheStore = memCache
-	options := scheduler.RunOptions{MaxParallel: 3, Cache: &scheduler.CacheOptions{
-		Enabled: true,
-		Store:   cacheStore,
-		Units:   []string{"source", "double", "increment", "factor", "bonus", "sum"},
-		Version: "demo-v1",
-	}}
+	plan, err := scheduler.Compile(graph, doers, scheduler.CompileOptions{
+		Cache: &scheduler.CacheOptions{
+			Enabled: true,
+			Store:   cacheStore,
+			Units:   []string{"source", "double", "increment", "factor", "bonus", "sum"},
+			Version: "demo-v1",
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("compile plan: %w", err)
+	}
+	batchPlan, err := plan.CompileBatch([]dag.ArtifactID{factorSeedID})
+	if err != nil {
+		return fmt.Errorf("compile batch plan: %w", err)
+	}
+	options := scheduler.RunOptions{MaxParallel: 3}
 	fixed := scheduler.ArtifactValues{factorSeedID: 3}
-	results, err := scheduler.RunBatch(ctx, graph, doers, fixed, cases, options)
+	results, err := batchPlan.Run(ctx, fixed, cases, options)
 	if err != nil {
 		return fmt.Errorf("run graph batch: %w", err)
 	}
@@ -228,7 +238,7 @@ func run(ctx context.Context, output io.Writer) error {
 		},
 	}
 	nextCases := []scheduler.ArtifactValues{{seedID: 7}, {seedID: 10}}
-	cached, err := scheduler.RunBatch(ctx, graph, doers, fixed, nextCases, cachedOpts)
+	cached, err := batchPlan.Run(ctx, fixed, nextCases, cachedOpts)
 	if err != nil {
 		return fmt.Errorf("run cached graph batch: %w", err)
 	}

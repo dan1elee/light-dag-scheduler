@@ -224,7 +224,8 @@ type preparedUnitCache struct {
 type preparedCache struct {
 	store   CacheStore
 	ttl     time.Duration
-	units   map[string]preparedUnitCache
+	units   map[string]*preparedUnitCache
+	byIndex []*preparedUnitCache
 	version string
 	keyFunc func(dag.Unit, ArtifactValues) (string, bool)
 }
@@ -236,35 +237,38 @@ func prepareCache(opts *CacheOptions, units []dag.Unit) (*preparedCache, error) 
 	if nilInterface(opts.Store) || opts.TTL < 0 || len(opts.Units) == 0 {
 		return nil, fmt.Errorf("%w: enabled cache requires a Store, non-negative TTL and non-empty Units", ErrInvalidRunConfig)
 	}
-	known := make(map[string]dag.Unit, len(units))
-	for _, unit := range units {
-		known[unit.ID] = unit
+	known := make(map[string]int, len(units))
+	for i, unit := range units {
+		known[unit.ID] = i
 	}
-	allowed := make(map[string]preparedUnitCache, len(opts.Units))
+	allowed := make(map[string]*preparedUnitCache, len(opts.Units))
+	byIndex := make([]*preparedUnitCache, len(units))
 	customKey := opts.KeyFunc != nil
 	for _, id := range opts.Units {
-		unit, ok := known[id]
+		idx, ok := known[id]
 		if !ok {
 			return nil, fmt.Errorf("%w: cache unit %q is not in the graph", ErrInvalidRunConfig, id)
 		}
 		if _, duplicate := allowed[id]; duplicate {
 			return nil, fmt.Errorf("%w: duplicate cache unit %q", ErrInvalidRunConfig, id)
 		}
-		sortedInputs, prefixState, err := buildUnitKeyPrefix(opts.Version, unit, customKey)
+		sortedInputs, prefixState, err := buildUnitKeyPrefix(opts.Version, units[idx], customKey)
 		if err != nil {
 			return nil, err
 		}
-		allowed[id] = preparedUnitCache{
+		meta := &preparedUnitCache{
 			sortedInputs: sortedInputs,
 			prefixState:  prefixState,
 		}
+		allowed[id] = meta
+		byIndex[idx] = meta
 	}
 	ttl := opts.TTL
 	if ttl == 0 {
 		ttl = defaultCacheTTL
 	}
 	return &preparedCache{
-		store: opts.Store, ttl: ttl, units: allowed,
+		store: opts.Store, ttl: ttl, units: allowed, byIndex: byIndex,
 		version: opts.Version, keyFunc: opts.KeyFunc,
 	}, nil
 }
@@ -313,10 +317,12 @@ func partitionPreparedCache(cache *preparedCache, units []dag.Unit) *preparedCac
 	if cache == nil {
 		return nil
 	}
-	selected := make(map[string]preparedUnitCache)
-	for _, unit := range units {
+	selected := make(map[string]*preparedUnitCache)
+	byIndex := make([]*preparedUnitCache, len(units))
+	for i, unit := range units {
 		if meta, ok := cache.units[unit.ID]; ok {
 			selected[unit.ID] = meta
+			byIndex[i] = meta
 		}
 	}
 	if len(selected) == 0 {
@@ -326,6 +332,7 @@ func partitionPreparedCache(cache *preparedCache, units []dag.Unit) *preparedCac
 		store:   cache.store,
 		ttl:     cache.ttl,
 		units:   selected,
+		byIndex: byIndex,
 		version: cache.version,
 		keyFunc: cache.keyFunc,
 	}
@@ -334,6 +341,13 @@ func partitionPreparedCache(cache *preparedCache, units []dag.Unit) *preparedCac
 func (c *preparedCache) enabled(id string) bool {
 	_, ok := c.units[id]
 	return ok
+}
+
+func (c *preparedCache) metaAt(idx int) *preparedUnitCache {
+	if c == nil || idx < 0 || idx >= len(c.byIndex) {
+		return nil
+	}
+	return c.byIndex[idx]
 }
 
 func (c *preparedCache) load(ctx context.Context, unit dag.Unit, key string) (outputs ArtifactValues, hit bool, err error) {
@@ -365,6 +379,10 @@ func (c *preparedCache) key(unit dag.Unit, inputs ArtifactValues) (string, bool,
 	if !ok {
 		return "", false, nil
 	}
+	return c.keyWithMeta(meta, unit, inputs)
+}
+
+func (c *preparedCache) keyWithMeta(meta *preparedUnitCache, unit dag.Unit, inputs ArtifactValues) (string, bool, error) {
 	h := sha256.New()
 	if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(meta.prefixState); err != nil {
 		return "", false, err
